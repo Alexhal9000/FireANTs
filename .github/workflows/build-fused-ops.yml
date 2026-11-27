@@ -152,7 +152,7 @@ jobs:
           cp /tmp/wheel/*.whl /out/
           /opt/venv/bin/pip install -q --no-deps /out/*.whl
           /opt/venv/bin/python -c "import torch, fireants_fused_ops; print('import OK, torch', torch.__version__)"
-          SO="$(/opt/venv/bin/python -c 'import fireants_fused_ops; print(fireants_fused_ops.__file__)')"
+          SO="$(/opt/venv/bin/python -c 'import torch, fireants_fused_ops; print(fireants_fused_ops.__file__)')"
           { /usr/local/cuda/bin/cuobjdump --list-elf "$SO"; /usr/local/cuda/bin/cuobjdump --list-ptx "$SO"; } > /out/archs_raw.txt
           echo "$TORCH_CUDA_ARCH_LIST" > /out/arch_list.txt
           chmod -R a+rw /out
@@ -213,7 +213,7 @@ jobs:
           copy wheel\*.whl out\ >nul
           for %%W in (out\*.whl) do venv\Scripts\python -m pip install -q --no-deps "%%W" || exit /b 1
           venv\Scripts\python -c "import torch, fireants_fused_ops; print('import OK, torch', torch.__version__)" || exit /b 1
-          for /f "delims=" %%p in ('venv\Scripts\python -c "import fireants_fused_ops; print(fireants_fused_ops.__file__)"') do set "PYD=%%p"
+          for /f "delims=" %%p in ('venv\Scripts\python -c "import torch, fireants_fused_ops; print(fireants_fused_ops.__file__)"') do set "PYD=%%p"
           cuobjdump --list-elf "%PYD%" > out\archs_raw.txt
           cuobjdump --list-ptx "%PYD%" >> out\archs_raw.txt
           echo %TORCH_CUDA_ARCH_LIST%> out\arch_list.txt
