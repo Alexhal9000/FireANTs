@@ -143,6 +143,9 @@ jobs:
           cp /src/LICENSE /tmp/build/LICENSE
           cd /tmp/build
           export CUDA_HOME=/usr/local/cuda
+          # python-build-standalone records clang as its compiler (sysconfig CC/CXX/LDSHARED), which
+          # this image does not have; torch then reports "clang++ (0.0.0)". Use the gcc toolset.
+          export CC=gcc CXX=g++ LDSHARED="g++ -shared"
           /opt/venv/bin/pip wheel --no-build-isolation --no-deps -w /tmp/wheel . 2>&1 | tail -n 40
           # Build tag = CUDA build (cu130 -> 130) so every wheel of a release has its own file name
           /opt/venv/bin/python -m wheel tags --build "${TAG#cu}" --remove /tmp/wheel/*.whl
@@ -190,6 +193,10 @@ jobs:
           call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
           set DISTUTILS_USE_SDK=1
           set MAX_JOBS=%NUMBER_OF_PROCESSORS%
+          REM nvcc + MSVC choke on an `if constexpr` block in torch/csrc/dynamo/compiled_autograd.h
+          REM ("error C2872: 'std': ambiguous symbol"); torch skips that block when USE_CUDA is
+          REM defined on Windows (pytorch PR 144707), as in its own CUDA build.
+          set NVCC_APPEND_FLAGS=-DUSE_CUDA
           python -m venv venv || exit /b 1
           venv\Scripts\python -m pip install -q --upgrade pip setuptools wheel ninja || exit /b 1
           venv\Scripts\python -m pip install -q torch==%TORCH_VERSION% --index-url https://download.pytorch.org/whl/%TAG% || exit /b 1
