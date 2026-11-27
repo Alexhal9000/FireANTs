@@ -1,0 +1,300 @@
+# Build FireANTs' fused CUDA kernels (fireants_fused_ops) as prebuilt wheels for Aurora.
+#
+# Lives in the FireANTs fork (WHEEL_REPO in fused_ops.conf) as
+#   .github/workflows/build-fused-ops.yml
+# The master copy is Aurora/deployment/shared/fused_ops_build/github_workflow/; copy it
+# to the fork again whenever it changes, and bump WORKFLOW_REVISION in fused_ops.conf.
+#
+# Started only by Aurora's deploy (deployment/shared/fused_ops_build/ensure_fused_ops.sh,
+# `gh workflow run`) when the fireants / torch / CUDA versions in Aurora's dev environment
+# change. It:
+#   1. builds the FireANTs source of the requested tag, UNMODIFIED, from the original
+#      repository (rohitrango/FireANTs), for every CUDA build x Linux/Windows;
+#   2. compiles for every GPU generation the CUDA toolkit supports from Turing (sm_75) up,
+#      read from `nvcc --list-gpu-arch`, plus PTX of the newest one, so new GPUs are picked
+#      up automatically when a newer CUDA is used (Jetson/embedded arches are skipped);
+#   3. publishes one GitHub release with the wheels, the FireANTs LICENSE and manifest.json
+#      (URL + SHA-256 per wheel), which the deploy copies into Aurora's installers.
+# No GPU is needed: GitHub's standard runners only compile.
+#
+# FireANTs License 1.0 section 4: wheels are redistributed from a fork that keeps every
+# notice; the LICENSE is inside each wheel and attached to the release.
+
+name: Build fused ops wheels for Aurora
+run-name: fused-ops ${{ inputs.release_tag }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      fireants_version:
+        description: "FireANTs version (git tag v<version> of rohitrango/FireANTs)"
+        required: true
+      torch_version:
+        description: "Exact PyTorch version, e.g. 2.11.0"
+        required: true
+      cuda_tags:
+        description: "PyTorch CUDA builds, space separated, e.g. 'cu130 cu128'"
+        required: true
+      python_version:
+        description: "CPython minor version for the Windows build, e.g. 3.13 (wheels are cp313 for any 3.13.x)"
+        required: true
+      python_standalone_url:
+        description: "python-build-standalone x86_64 Linux install_only tarball of that version"
+        required: true
+      release_tag:
+        description: "Release to create, e.g. fused-ops-fa1.5.0-torch2.11.0-cu130.cu128-w1"
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Resolve the newest CUDA toolkit patch for each CUDA build
+        id: plan
+        env:
+          CUDA_TAGS: ${{ inputs.cuda_tags }}
+        shell: python
+        run: |
+          import json, os, re, urllib.request
+
+          # nvidia/cuda images: <major>.<minor>.<patch>-devel-rockylinux8 (glibc 2.28)
+          names, url = [], ("https://hub.docker.com/v2/repositories/nvidia/cuda/tags"
+                            "?page_size=100&name=-devel-rockylinux8")
+          while url:
+              page = json.load(urllib.request.urlopen(url, timeout=60))
+              names += [t["name"] for t in page["results"]]
+              url = page.get("next")
+
+          def newest_patch(major_minor):
+              pat = re.compile(rf"^{re.escape(major_minor)}\.(\d+)-devel-rockylinux8$")
+              patches = sorted(int(m.group(1)) for n in names if (m := pat.match(n)))
+              if not patches:
+                  raise SystemExit(f"no nvidia/cuda {major_minor}.x devel-rockylinux8 image")
+              return f"{major_minor}.{patches[-1]}"
+
+          include = []
+          for tag in os.environ["CUDA_TAGS"].split():
+              digits = tag.removeprefix("cu")          # cu130 -> 13.0, cu128 -> 12.8
+              cuda = newest_patch(f"{digits[:-1]}.{digits[-1]}")
+              for target in ("linux", "windows"):
+                  include.append({"target": target, "tag": tag, "cuda": cuda,
+                                  "runner": "ubuntu-latest" if target == "linux" else "windows-2022"})
+          print(json.dumps(include, indent=2))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("matrix=" + json.dumps({"include": include}) + "\n")
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    env:
+      TAG: ${{ matrix.tag }}
+      CUDA_VERSION: ${{ matrix.cuda }}
+      TORCH_VERSION: ${{ inputs.torch_version }}
+      # Which nvcc --list-gpu-arch entries become TORCH_CUDA_ARCH_LIST (shared by both OSes)
+      ARCH_FILTER: |
+        import re, sys
+        SKIP = {72, 87, 88, 101, 110, 121}   # Jetson / DRIVE / DGX Spark: not Aurora targets
+        caps = sorted({int(c) for c in re.findall(r"compute_(\d+)", sys.stdin.read())})
+        caps = [c for c in caps if c >= 75 and c not in SKIP]
+        print(";".join(f"{c // 10}.{c % 10}" for c in caps) + "+PTX")
+    steps:
+      - name: FireANTs source (original repository, unmodified)
+        uses: actions/checkout@v4
+        with:
+          repository: rohitrango/FireANTs
+          ref: v${{ inputs.fireants_version }}
+          path: src
+
+      # ---------------- Linux: glibc 2.28 container, Aurora's pinned standalone CPython
+      - name: Free disk space (CUDA image + PyTorch need ~20 GB)
+        if: matrix.target == 'linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Build (Linux)
+        if: matrix.target == 'linux'
+        env:
+          PY_URL: ${{ inputs.python_standalone_url }}
+        run: |
+          mkdir -p out
+          printf '%s\n' "$ARCH_FILTER" > arch_filter.py
+          docker run --rm -i -v "$PWD/src:/src:ro" -v "$PWD/out:/out" -v "$PWD/arch_filter.py:/arch_filter.py:ro" \
+            -e PY_URL -e TORCH_VERSION -e TAG -e MAX_JOBS="$(nproc)" \
+            "nvidia/cuda:${CUDA_VERSION}-devel-rockylinux8" bash -s << 'INNER'
+          set -euo pipefail
+          dnf install -y -q gcc-toolset-13-gcc-c++ >/dev/null
+          source /opt/rh/gcc-toolset-13/enable
+          curl -fsSL "$PY_URL" -o /tmp/python.tar.gz
+          tar -xzf /tmp/python.tar.gz -C /opt
+          /opt/python/bin/python3 -m venv /opt/venv
+          /opt/venv/bin/pip install -q --upgrade pip setuptools wheel ninja
+          /opt/venv/bin/pip install -q "torch==${TORCH_VERSION}" --index-url "https://download.pytorch.org/whl/${TAG}"
+          export TORCH_CUDA_ARCH_LIST="$(/usr/local/cuda/bin/nvcc --list-gpu-arch | /opt/venv/bin/python /arch_filter.py)"
+          echo "TORCH_CUDA_ARCH_LIST=$TORCH_CUDA_ARCH_LIST"
+          cp -r /src/fused_ops /tmp/build
+          cp /src/LICENSE /tmp/build/LICENSE
+          cd /tmp/build
+          export CUDA_HOME=/usr/local/cuda
+          /opt/venv/bin/pip wheel --no-build-isolation --no-deps -w /tmp/wheel . 2>&1 | tail -n 40
+          # Build tag = CUDA build (cu130 -> 130) so every wheel of a release has its own file name
+          /opt/venv/bin/python -m wheel tags --build "${TAG#cu}" --remove /tmp/wheel/*.whl
+          cp /tmp/wheel/*.whl /out/
+          /opt/venv/bin/pip install -q --no-deps /out/*.whl
+          /opt/venv/bin/python -c "import torch, fireants_fused_ops; print('import OK, torch', torch.__version__)"
+          SO="$(/opt/venv/bin/python -c 'import fireants_fused_ops; print(fireants_fused_ops.__file__)')"
+          { /usr/local/cuda/bin/cuobjdump --list-elf "$SO"; /usr/local/cuda/bin/cuobjdump --list-ptx "$SO"; } > /out/archs_raw.txt
+          echo "$TORCH_CUDA_ARCH_LIST" > /out/arch_list.txt
+          chmod -R a+rw /out
+          INNER
+          ls -l out
+
+      # ---------------- Windows: MSVC 2022 (preinstalled) + CUDA toolkit installed silently
+      - name: Python (Windows)
+        if: matrix.target == 'windows'
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: CUDA toolkit (Windows)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $mm = ($env:CUDA_VERSION -split '\.')[0..1] -join '.'
+          $url = "https://developer.download.nvidia.com/compute/cuda/$env:CUDA_VERSION/network_installers/cuda_${env:CUDA_VERSION}_windows_network.exe"
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile cuda_installer.exe
+          # Whole toolkit, silently: PyTorch's extension headers pull in cuBLAS, cuSPARSE,
+          # cuSOLVER, ... headers, and package names change between CUDA releases.
+          $p = Start-Process -FilePath .\cuda_installer.exe -ArgumentList '-s' -Wait -PassThru
+          Write-Host "CUDA installer exit code: $($p.ExitCode)"
+          $cuda = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v$mm"
+          if (-not (Test-Path "$cuda\bin\nvcc.exe")) { throw "nvcc not found under $cuda" }
+          "CUDA_HOME=$cuda" | Out-File -Append $env:GITHUB_ENV
+          "CUDA_PATH=$cuda" | Out-File -Append $env:GITHUB_ENV
+          "$cuda\bin" | Out-File -Append $env:GITHUB_PATH
+          & "$cuda\bin\nvcc.exe" --version
+
+      - name: Build (Windows)
+        if: matrix.target == 'windows'
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          set DISTUTILS_USE_SDK=1
+          set MAX_JOBS=%NUMBER_OF_PROCESSORS%
+          python -m venv venv || exit /b 1
+          venv\Scripts\python -m pip install -q --upgrade pip setuptools wheel ninja || exit /b 1
+          venv\Scripts\python -m pip install -q torch==%TORCH_VERSION% --index-url https://download.pytorch.org/whl/%TAG% || exit /b 1
+          python -c "import os; open('arch_filter.py','w').write(os.environ['ARCH_FILTER'])"
+          for /f "delims=" %%a in ('nvcc --list-gpu-arch ^| venv\Scripts\python arch_filter.py') do set "TORCH_CUDA_ARCH_LIST=%%a"
+          echo TORCH_CUDA_ARCH_LIST=%TORCH_CUDA_ARCH_LIST%
+          xcopy /e /i /q src\fused_ops build >nul
+          copy /y src\LICENSE build\LICENSE >nul
+          mkdir out wheel
+          pushd build
+          ..\venv\Scripts\python -m pip wheel --no-build-isolation --no-deps -w ..\wheel . || exit /b 1
+          popd
+          for %%W in (wheel\*.whl) do venv\Scripts\python -m wheel tags --build %TAG:cu=% --remove "%%W" || exit /b 1
+          copy wheel\*.whl out\ >nul
+          for %%W in (out\*.whl) do venv\Scripts\python -m pip install -q --no-deps "%%W" || exit /b 1
+          venv\Scripts\python -c "import torch, fireants_fused_ops; print('import OK, torch', torch.__version__)" || exit /b 1
+          for /f "delims=" %%p in ('venv\Scripts\python -c "import fireants_fused_ops; print(fireants_fused_ops.__file__)"') do set "PYD=%%p"
+          cuobjdump --list-elf "%PYD%" > out\archs_raw.txt
+          cuobjdump --list-ptx "%PYD%" >> out\archs_raw.txt
+          echo %TORCH_CUDA_ARCH_LIST%> out\arch_list.txt
+          dir out
+
+      - name: Keep the wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.target }}-${{ matrix.tag }}
+          path: out/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: FireANTs LICENSE
+        uses: actions/checkout@v4
+        with:
+          repository: rohitrango/FireANTs
+          ref: v${{ inputs.fireants_version }}
+          path: src
+          sparse-checkout: LICENSE
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: manifest.json (URL + SHA-256 of every wheel)
+        env:
+          REPO: ${{ github.repository }}
+          RELEASE: ${{ inputs.release_tag }}
+          FIREANTS: ${{ inputs.fireants_version }}
+          TORCH: ${{ inputs.torch_version }}
+        shell: python
+        run: |
+          import datetime, hashlib, json, os, pathlib
+          platforms = {"linux": "linux_x86_64", "windows": "win_amd64"}
+          wheels = []
+          for folder in sorted(pathlib.Path("dist").iterdir()):
+              _, target, tag = folder.name.split("-")          # wheel-<target>-<tag>
+              (whl,) = folder.glob("*.whl")
+              parts = whl.stem.split("-")                      # name-ver-build-py-abi-plat
+              arch_list = (folder / "arch_list.txt").read_text().strip()
+              wheels.append({
+                  "torch": os.environ["TORCH"], "cuda": tag, "python": parts[3],
+                  "platform": platforms[target], "version": parts[1], "filename": whl.name,
+                  "url": f"https://github.com/{os.environ['REPO']}/releases/download/{os.environ['RELEASE']}/{whl.name}",
+                  "sha256": hashlib.sha256(whl.read_bytes()).hexdigest(),
+                  "bytes": whl.stat().st_size, "torch_cuda_arch_list": arch_list,
+              })
+              pathlib.Path("upload").mkdir(exist_ok=True)
+              (pathlib.Path("upload") / whl.name).write_bytes(whl.read_bytes())
+          manifest = {
+              "_comment": "Prebuilt fireants_fused_ops wheels for Aurora's install_fused_ops.py. "
+                          "Generated by the fork's build-fused-ops workflow; do not edit by hand.",
+              "enabled": True, "generated": datetime.date.today().isoformat(),
+              "release": os.environ["RELEASE"], "fireants_tag": "v" + os.environ["FIREANTS"],
+              "wheel_repo": os.environ["REPO"], "wheels": wheels,
+          }
+          pathlib.Path("upload/manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          print(json.dumps(manifest, indent=2))
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release_tag }}
+        run: |
+          cp src/LICENSE upload/LICENSE
+          cat > notes.md << EOF
+          Prebuilt **fireants_fused_ops** wheels (FireANTs fused CUDA kernels) for the Aurora installers.
+
+          * Built unmodified from FireANTs \`v${{ inputs.fireants_version }}\` (\`fused_ops/\`) of https://github.com/rohitrango/FireANTs by Rohit Jena,
+            under the FireANTs License 1.0 (LICENSE attached and inside each wheel).
+          * PyTorch ${{ inputs.torch_version }} (${{ inputs.cuda_tags }}), Python ${{ inputs.python_version }}, Linux x86_64 (glibc >= 2.28) and Windows x64.
+          * GPU code: every generation from Turing (sm_75) supported by each CUDA toolkit, plus PTX (see manifest.json).
+
+          If you use the fused kernels in research, please cite:
+          Jena R, Zope V, Chaudhari P, Gee JC. A Scalable Distributed Framework for Multimodal GigaVoxel Image Registration. arXiv:2509.25044 (2025).
+          EOF
+          if gh release view "$RELEASE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE" --repo "$GITHUB_REPOSITORY" --clobber upload/*
+            gh release edit "$RELEASE" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          else
+            gh release create "$RELEASE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "fireants_fused_ops for Aurora: FireANTs ${{ inputs.fireants_version }}, torch ${{ inputs.torch_version }}" \
+              --notes-file notes.md upload/*
+          fi
